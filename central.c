@@ -260,7 +260,6 @@ if (access("/tmp/central_so.lock", F_OK) == 0) {
 	strcpy(caminho_tarifador, config.bindir);
 	strcat(caminho_tarifador, "/tarifador");
 	execl(caminho_tarifador, "tarifador", NULL);
-        execl("./tarifador", "tarifador", NULL);
 
         perror("Erro no exec");
         exit(1);
