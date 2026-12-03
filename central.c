@@ -5,10 +5,58 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <pthread.h>
+#include <errno.h>
 
 #include "central.h"
+typedef struct {
+    int fd_pipe;
+    int stop;
+    Estatisticas *stats;
+    pthread_mutex_t mutex;
+} TDADOS;
 
 int central_ativa = 1;
+
+void acorda_thread(int sig) {
+    (void)sig;
+}
+//funcao thread
+void *tarefa_ler_pipe(void *dados) {
+    TDADOS *pdados = (TDADOS *) dados;
+    char buffer[256];
+
+    while (1) {
+        pthread_mutex_lock(&pdados->mutex);
+        int parar = (pdados->stop == 0 || !central_ativa);
+        pthread_mutex_unlock(&pdados->mutex);
+
+        if (parar) {
+            break;
+        }
+
+        ssize_t n = read(pdados->fd_pipe, buffer, sizeof(buffer) - 1);
+        if (n > 0) {
+            buffer[n] = '\0';
+
+            pthread_mutex_lock(&pdados->mutex);
+            printf("\n[CENTRAL_PIPE] Recebido: %s\n", buffer);
+            fflush(stdout);
+            pthread_mutex_unlock(&pdados->mutex);
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("Erro ao ler do CENTRAL_PIPE");
+            break;
+        }
+    }
+
+    pthread_exit(NULL);
+}
 
 
 void tratador_sinais(int sig) {
@@ -189,18 +237,29 @@ void ler_comandos(Estatisticas *stats, int canal_ct[2], int canal_tc[2]) {
 }
 
 int main(int argc, char *argv[]) {
-	signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     sa.sa_handler = tratador_sinais;
     sa.sa_flags = 0;
     sigemptyset(&sa.sa_mask);
-    
+
     if (sigaction(SIGINT, &sa, NULL) == -1) {
         perror("Erro ao configurar sinais");
         return 1;
     }
-//ficheiro tmp
-if (access("/tmp/central_so.lock", F_OK) == 0) {
+
+    /* Handler para acordar a thread bloqueada em read() no encerramento */
+    struct sigaction sa_usr;
+    sa_usr.sa_handler = acorda_thread;
+    sa_usr.sa_flags = 0;
+    sigemptyset(&sa_usr.sa_mask);
+    if (sigaction(SIGUSR1, &sa_usr, NULL) == -1) {
+        perror("Erro ao configurar SIGUSR1");
+        return 1;
+    }
+
+    // ficheiro tmp
+    if (access("/tmp/central_so.lock", F_OK) == 0) {
         printf("Erro: A Central já se encontra em execução!\n");
         return 1; // Sai imediatamente se o ficheiro já existir
     }
@@ -214,9 +273,28 @@ if (access("/tmp/central_so.lock", F_OK) == 0) {
 
     ConfigCentral config;
     Estatisticas stats = {0};
-
-    if (carregar_config_central(argc, argv, &config) == -1)
+    if (carregar_config_central(argc, argv, &config) == -1) {
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
         return 1;
+    }
+
+    /* Criacao e abertura do named pipe principal */
+    if (mkfifo(config.central_pipe, 0666) == -1) {
+        perror("Erro ao criar CENTRAL_PIPE");
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
+        return 1;
+    }
+
+    int fd_central_pipe = open(config.central_pipe, O_RDWR);
+    if (fd_central_pipe == -1) {
+        perror("Erro ao abrir CENTRAL_PIPE");
+        unlink(config.central_pipe);
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
+        return 1;
+    }
 
     printf("Maximo estafetas: %d\n", config.max_estafetas);
     printf("Prazo aceitacao: %d\n", config.prazo_aceitacao);
@@ -226,29 +304,45 @@ if (access("/tmp/central_so.lock", F_OK) == 0) {
     int canal_ct[2];
     if (pipe(canal_ct) == -1) {
         perror("Erro na criacao do pipe");
+        close(fd_central_pipe);
+        unlink(config.central_pipe);
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
         return 1;
     }
 
     int canal_tc[2];
     if (pipe(canal_tc) == -1) {
         perror("Erro na criacao do pipe");
-
         close(canal_ct[0]);
         close(canal_ct[1]);
-
+        close(fd_central_pipe);
+        unlink(config.central_pipe);
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
         return 1;
     }
-    
+
     pid_t pid = fork();
 
     if (pid == -1) {
         perror("Erro no fork");
+        close(canal_ct[0]);
+        close(canal_ct[1]);
+        close(canal_tc[0]);
+        close(canal_tc[1]);
+        close(fd_central_pipe);
+        unlink(config.central_pipe);
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
         return 1;
     }
 
     if (pid == 0) {
         close(canal_ct[1]);
         close(canal_tc[0]);
+        close(fd_central_pipe);
+        close(fd_lock);
 
         dup2(canal_ct[0], STDIN_FILENO);
         dup2(canal_tc[1], STDOUT_FILENO);
@@ -256,10 +350,10 @@ if (access("/tmp/central_so.lock", F_OK) == 0) {
         close(canal_ct[0]);
         close(canal_tc[1]);
 
-	char caminho_tarifador[512];
-	strcpy(caminho_tarifador, config.bindir);
-	strcat(caminho_tarifador, "/tarifador");
-	execl(caminho_tarifador, "tarifador", NULL);
+        char caminho_tarifador[512];
+        strcpy(caminho_tarifador, config.bindir);
+        strcat(caminho_tarifador, "/tarifador");
+        execl(caminho_tarifador, "tarifador", NULL);
 
         perror("Erro no exec");
         exit(1);
@@ -268,7 +362,37 @@ if (access("/tmp/central_so.lock", F_OK) == 0) {
     close(canal_ct[0]);
     close(canal_tc[1]);
 
+    /* Inicializacao dos dados e criacao da thread de leitura do CENTRAL_PIPE */
+    TDADOS dados_pipe;
+    dados_pipe.fd_pipe = fd_central_pipe;
+    dados_pipe.stop = 1;
+    dados_pipe.stats = &stats;
+    pthread_mutex_init(&dados_pipe.mutex, NULL);
+
+    pthread_t t_pipe;
+    if (pthread_create(&t_pipe, NULL, tarefa_ler_pipe, &dados_pipe) != 0) {
+        perror("Erro ao criar thread");
+        pthread_mutex_destroy(&dados_pipe.mutex);
+        close(canal_ct[1]);
+        close(canal_tc[0]);
+        waitpid(pid, NULL, 0);
+        close(fd_central_pipe);
+        unlink(config.central_pipe);
+        close(fd_lock);
+        unlink("/tmp/central_so.lock");
+        return 1;
+    }
+
     ler_comandos(&stats, canal_ct, canal_tc);
+
+    /* Encerramento ordenado da thread de leitura */
+    pthread_mutex_lock(&dados_pipe.mutex);
+    dados_pipe.stop = 0;
+    pthread_mutex_unlock(&dados_pipe.mutex);
+
+    pthread_kill(t_pipe, SIGUSR1);
+    pthread_join(t_pipe, NULL);
+    pthread_mutex_destroy(&dados_pipe.mutex);
 
     close(canal_ct[1]);
     close(canal_tc[0]);
@@ -276,12 +400,23 @@ if (access("/tmp/central_so.lock", F_OK) == 0) {
     int retProc;
     waitpid(pid, &retProc, 0);
 
-    //apagar o ficheiro tmp
+    /* Remover o named pipe principal */
+    close(fd_central_pipe);
+    unlink(config.central_pipe);
+
+    // apagar o ficheiro tmp
     close(fd_lock);
     unlink("/tmp/central_so.lock");
 
     printf("Central encerrada.\n");
 
     return 0;
-}   //export CENTRAL_PIPE="/tmp/central_pipe" para testar
+} // export CENTRAL_PIPE="/tmp/central_pipe" para testar
+
+
+
+
+
+
+
 
