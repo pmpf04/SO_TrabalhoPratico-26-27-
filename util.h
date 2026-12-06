@@ -29,6 +29,11 @@
 #define MSG_RES_GANHOS      "resGanhos"
 #define MSG_ENCERRAR        "encerra"
 
+#define REGISTO_ACEITE 1
+#define REGISTO_NOME_EXISTENTE 0
+#define REGISTO_SEM_VAGAS -1
+#define MSG_RES_REGISTO "resRegisto"
+
 
 /* Mensagem obrigatoria do gerador */
 typedef struct {

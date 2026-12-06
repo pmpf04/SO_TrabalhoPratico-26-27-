@@ -47,6 +47,12 @@ typedef struct {
     int id_pedido_atual;
     int entregas_concluidas;
     float total_ganho;
+
+    int fd_central_para_estafeta;
+    int fd_estafeta_para_central;
+
+    char pipe_central_para_estafeta[TAM_NOME_PIPE];
+    char pipe_estafeta_para_central[TAM_NOME_PIPE];
 } Estafeta;
 
 /* Estatisticas gerais da central */

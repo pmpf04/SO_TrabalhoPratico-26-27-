@@ -14,44 +14,274 @@ typedef struct {
     int fd_pipe;
     int stop;
     Estatisticas *stats;
+    ConfigCentral *config;
+
+    Estafeta estafetas[MAX_ESTAFETAS];
+    int num_estafetas;
+
+    pthread_t threads_estafetas[MAX_ESTAFETAS];
+    int threads_ativas[MAX_ESTAFETAS];
+
     pthread_mutex_t mutex;
 } TDADOS;
 
-int central_ativa = 1;
+volatile sig_atomic_t central_ativa = 1;
+volatile sig_atomic_t parar_leitura = 0;
 
 void acorda_thread(int sig) {
     (void)sig;
 }
+void *tarefa_ler_estafeta(void *dados);
+void registar_estafeta(TDADOS *pdados, MensagemRegistoEst *mensagem) {
+    int i;
+    int resultado = REGISTO_ACEITE;
+    int fd_estafeta_para_central;
+    int fd_central_para_estafeta;
+
+    MensagemResposta resposta;
+
+    mensagem->username[TAM_USERNAME - 1] = '\0';
+    mensagem->pipe_central_para_estafeta[TAM_NOME_PIPE - 1] = '\0';
+    mensagem->pipe_estafeta_para_central[TAM_NOME_PIPE - 1] = '\0';
+
+    pthread_mutex_lock(&pdados->mutex);
+
+    /* Verificar se o username ja existe */
+    for (i = 0; i < pdados->num_estafetas; i++) {
+        if (strcmp(pdados->estafetas[i].username, mensagem->username) == 0) {
+            resultado = REGISTO_NOME_EXISTENTE;
+            break;
+        }
+    }
+
+    /* Verificar se ainda ha vagas */
+    if (resultado == REGISTO_ACEITE &&
+        pdados->num_estafetas >= pdados->config->max_estafetas) {
+        resultado = REGISTO_SEM_VAGAS;
+    }
+
+    pthread_mutex_unlock(&pdados->mutex);
+
+    fd_estafeta_para_central =
+        open(mensagem->pipe_estafeta_para_central, O_RDONLY);
+
+    if (fd_estafeta_para_central == -1) {
+        perror("Erro ao abrir FIFO do estafeta para a central");
+        return;
+    }
+    fd_central_para_estafeta =
+        open(mensagem->pipe_central_para_estafeta, O_WRONLY);
+
+    if (fd_central_para_estafeta == -1) {
+        perror("Erro ao abrir FIFO da central para o estafeta");
+        close(fd_estafeta_para_central);
+        return;
+    }
+
+    strcpy(resposta.tipo, MSG_RES_REGISTO);
+    resposta.resultado = resultado;
+
+    if (write(fd_central_para_estafeta,
+              &resposta, sizeof(resposta)) != sizeof(resposta)) {
+        perror("Erro ao enviar resposta do registo");
+        close(fd_estafeta_para_central);
+        close(fd_central_para_estafeta);
+        return;
+    }
+
+    if (resultado == REGISTO_ACEITE) {
+        pthread_mutex_lock(&pdados->mutex);
+
+        i = pdados->num_estafetas;
+
+        pdados->estafetas[i].id = i + 1;
+        strcpy(pdados->estafetas[i].username, mensagem->username);
+
+        pdados->estafetas[i].estado = ESTAFETA_LIVRE;
+        pdados->estafetas[i].id_pedido_atual = -1;
+        pdados->estafetas[i].entregas_concluidas = 0;
+        pdados->estafetas[i].total_ganho = 0;
+
+        pdados->estafetas[i].fd_estafeta_para_central =
+            fd_estafeta_para_central;
+
+        pdados->estafetas[i].fd_central_para_estafeta =
+            fd_central_para_estafeta;
+
+        strcpy(pdados->estafetas[i].pipe_central_para_estafeta,
+               mensagem->pipe_central_para_estafeta);
+
+        strcpy(pdados->estafetas[i].pipe_estafeta_para_central,
+               mensagem->pipe_estafeta_para_central);
+
+        pdados->num_estafetas++;
+
+        pthread_mutex_unlock(&pdados->mutex);
+            if (pthread_create(&pdados->threads_estafetas[i],
+                       NULL,
+                       tarefa_ler_estafeta,
+                       &pdados->estafetas[i]) != 0) {
+
+            perror("Erro ao criar thread do estafeta");
+        }
+        else {
+            pdados->threads_ativas[i] = 1;
+    }
+
+        printf("\nEstafeta %s registado com sucesso! ID: %d\n",
+               mensagem->username, i + 1);
+    }
+    else {
+        printf("\nRegisto recusado para %s. Codigo: %d\n",
+               mensagem->username, resultado);
+
+        close(fd_estafeta_para_central);
+        close(fd_central_para_estafeta);
+    }
+}
+
+int ler_exatamente(int fd, void *buffer, int tamanho) {
+    int total = 0;
+    int n;
+
+    while (total < tamanho) {
+        n = read(fd, (char *)buffer + total, tamanho - total);
+
+        if (n <= 0) {
+            if (n == -1 && errno == EINTR) {
+                if (!central_ativa || parar_leitura)
+                    return -1;
+            continue;
+    }
+
+            return -1;
+        }
+
+        total += n;
+    }
+
+    return total;
+}
+void *tarefa_ler_estafeta(void *dados) {
+
+    Estafeta *estafeta = (Estafeta *)dados;
+    char tipo[TAM_TIPO];
+
+    while (central_ativa) {
+
+        /* Ler o tipo da mensagem */
+        if (ler_exatamente(estafeta->fd_estafeta_para_central,
+                           tipo, TAM_TIPO) == -1) {
+
+            if (central_ativa) {
+                printf("\nEstafeta %s desligou-se.\n",
+                       estafeta->username);
+            }
+
+            break;
+        }
+
+        /* Comando aceita */
+        if (strcmp(tipo, MSG_ACEITA) == 0) {
+
+            MensagemAceita mensagem;
+
+            memcpy(mensagem.tipo, tipo, TAM_TIPO);
+
+            if (ler_exatamente(estafeta->fd_estafeta_para_central,
+                               (char *)&mensagem + TAM_TIPO,
+                               sizeof(mensagem) - TAM_TIPO) == -1) {
+                break;
+            }
+
+            printf("\nEstafeta %s enviou: aceita %d\n",
+                   estafeta->username, mensagem.id_pedido);
+        }
+
+        /* Comandos sem dados adicionais */
+        else if (strcmp(tipo, MSG_ENTREGUE) == 0) {
+            printf("\nEstafeta %s enviou: entregue\n",
+                   estafeta->username);
+        }
+
+        else if (strcmp(tipo, MSG_ESTADO) == 0) {
+            printf("\nEstafeta %s enviou: estado\n",
+                   estafeta->username);
+        }
+
+        else if (strcmp(tipo, MSG_GANHOS) == 0) {
+            printf("\nEstafeta %s enviou: ganhos\n",
+                   estafeta->username);
+        }
+
+        else if (strcmp(tipo, MSG_SAI) == 0) {
+            printf("\nEstafeta %s pretende sair.\n",
+                   estafeta->username);
+            break;
+        }
+
+        else {
+            printf("\nMensagem desconhecida do estafeta %s: %s\n",
+                   estafeta->username, tipo);
+        }
+    }
+
+    return NULL;
+}
 //funcao thread
 void *tarefa_ler_pipe(void *dados) {
     TDADOS *pdados = (TDADOS *) dados;
-    char buffer[256];
+    char tipo[TAM_TIPO];
 
     while (1) {
         pthread_mutex_lock(&pdados->mutex);
         int parar = (pdados->stop == 0 || !central_ativa);
         pthread_mutex_unlock(&pdados->mutex);
 
-        if (parar) {
+        if (parar)
+            break;
+
+        /* Ler o campo tipo */
+        if (ler_exatamente(pdados->fd_pipe, tipo, TAM_TIPO) == -1) {
+            if (!central_ativa)
+                break;
+
+            perror("Erro ao ler CENTRAL_PIPE");
             break;
         }
 
-        ssize_t n = read(pdados->fd_pipe, buffer, sizeof(buffer) - 1);
-        if (n > 0) {
-            buffer[n] = '\0';
+        if (strcmp(tipo, MSG_REGISTO_EST) == 0) {
+            MensagemRegistoEst mensagem;
 
-            pthread_mutex_lock(&pdados->mutex);
-            printf("\n[CENTRAL_PIPE] Recebido: %s\n", buffer);
-            fflush(stdout);
-            pthread_mutex_unlock(&pdados->mutex);
-        } else if (n == 0) {
-            break;
-        } else {
-            if (errno == EINTR) {
-                continue;
+            memcpy(mensagem.tipo, tipo, TAM_TIPO);
+
+            if (ler_exatamente(pdados->fd_pipe,
+                               (char *)&mensagem + TAM_TIPO,
+                               sizeof(mensagem) - TAM_TIPO) == -1) {
+                perror("Erro ao ler mensagem de registo");
+                break;
             }
-            perror("Erro ao ler do CENTRAL_PIPE");
-            break;
+
+            registar_estafeta(pdados, &mensagem);
+        }
+        else if (strcmp(tipo, MSG_PEDIDO) == 0) {
+            MensagemPedido mensagem;
+
+            memcpy(mensagem.tipo, tipo, TAM_TIPO);
+
+            if (ler_exatamente(pdados->fd_pipe,
+                               (char *)&mensagem + TAM_TIPO,
+                               sizeof(mensagem) - TAM_TIPO) == -1) {
+                perror("Erro ao ler mensagem de pedido");
+                break;
+            }
+
+            printf("\n[CENTRAL_PIPE] Pedido recebido: %s\n",
+                   mensagem.corpo);
+        }
+        else {
+            printf("\n[CENTRAL_PIPE] Tipo de mensagem desconhecido: %s\n",
+                   tipo);
         }
     }
 
@@ -364,9 +594,15 @@ int main(int argc, char *argv[]) {
 
     /* Inicializacao dos dados e criacao da thread de leitura do CENTRAL_PIPE */
     TDADOS dados_pipe;
+
     dados_pipe.fd_pipe = fd_central_pipe;
     dados_pipe.stop = 1;
     dados_pipe.stats = &stats;
+    dados_pipe.config = &config;
+    dados_pipe.num_estafetas = 0;
+    for (int i = 0; i < MAX_ESTAFETAS; i++) {
+    dados_pipe.threads_ativas[i] = 0;
+    }
     pthread_mutex_init(&dados_pipe.mutex, NULL);
 
     pthread_t t_pipe;
@@ -411,12 +647,9 @@ int main(int argc, char *argv[]) {
     printf("Central encerrada.\n");
 
     return 0;
-} // export CENTRAL_PIPE="/tmp/central_pipe" para testar
+} 
 
-
-
-
-
-
+//rm /tmp/central_so.lock
+    //CENTRAL_PIPE="/tmp/central_pipe" ./central
 
 
