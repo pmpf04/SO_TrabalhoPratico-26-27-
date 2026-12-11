@@ -1,6 +1,7 @@
 #ifndef CENTRAL_H
 #define CENTRAL_H
 
+#include <time.h>
 #include "util.h"
 
 /* Valores por omissao da central */
@@ -37,6 +38,8 @@ typedef struct {
     float valor;
     int estado;
     int id_estafeta;
+    time_t instante_expiracao;
+    int tempo_restante;
 } Pedido;
 
 /* Informacao de um estafeta gerido pela central */
@@ -47,12 +50,11 @@ typedef struct {
     int id_pedido_atual;
     int entregas_concluidas;
     float total_ganho;
-
     int fd_central_para_estafeta;
     int fd_estafeta_para_central;
-
     char pipe_central_para_estafeta[TAM_NOME_PIPE];
     char pipe_estafeta_para_central[TAM_NOME_PIPE];
+    int ativo;
 } Estafeta;
 
 /* Estatisticas gerais da central */
@@ -64,6 +66,5 @@ typedef struct {
     int pedidos_perdidos;
     float valor_total;
 } Estatisticas;
-
 
 #endif
