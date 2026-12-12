@@ -46,56 +46,53 @@ void acorda_thread(int sig) {
 void *tarefa_ler_estafeta(void *dados);
 
 static int adquirir_instancia_unica_pipe(const char *pipe_path) {
-    if (mkfifo(pipe_path, 0666) == -1 && errno != EEXIST) {
-        perror("Erro ao criar CENTRAL_PIPE");
-        return -1;
+    if (access(pipe_path, F_OK) == 0) {
+        struct stat st;
+        if (stat(pipe_path, &st) == -1) {
+            perror("Erro ao verificar CENTRAL_PIPE");
+            return -1;
+        }
+        if (!S_ISFIFO(st.st_mode)) {
+            fprintf(stderr, "Erro: %s existe mas nao e um FIFO.\n", pipe_path);
+            return -1;
+        }
+
+        int fd_teste = open(pipe_path, O_WRONLY | O_NONBLOCK);
+        if (fd_teste != -1) {
+            close(fd_teste);
+            fprintf(stderr, "Erro: Ja existe outra instancia da Central em execucao!\n");
+            return -1;
+        }
+
+        if (errno != ENXIO) {
+            perror("Erro ao verificar CENTRAL_PIPE existente");
+            return -1;
+        }
+
+        /* FIFO residual sem leitor ativo (ex.: terminacao forcada anterior) */
+        unlink(pipe_path);
     }
 
-    struct stat st;
-    if (stat(pipe_path, &st) == -1) {
-        perror("Erro ao verificar CENTRAL_PIPE");
-        return -1;
-    }
-    if (!S_ISFIFO(st.st_mode)) {
-        fprintf(stderr, "Erro: %s existe mas nao e um FIFO.\n", pipe_path);
+    if (mkfifo(pipe_path, 0666) == -1) {
+        if (errno == EEXIST) {
+            fprintf(stderr, "Erro: Ja existe outra instancia da Central em execucao!\n");
+        } else {
+            perror("Erro ao criar CENTRAL_PIPE");
+        }
         return -1;
     }
 
     int fd = open(pipe_path, O_RDWR);
     if (fd == -1) {
         perror("Erro ao abrir CENTRAL_PIPE");
-        return -1;
-    }
-
-    struct flock fl;
-    memset(&fl, 0, sizeof(fl));
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = 0;
-    fl.l_len = 0;
-
-    if (fcntl(fd, F_SETLK, &fl) == -1) {
-        if (errno == EACCES || errno == EAGAIN) {
-            fprintf(stderr, "Erro: Ja existe outra instancia da Central em execucao!\n");
-        } else {
-            perror("Erro ao bloquear CENTRAL_PIPE (fcntl)");
-        }
-        close(fd);
+        unlink(pipe_path);
         return -1;
     }
 
     return fd;
 }
-
 static void libertar_instancia_unica_pipe(int fd, const char *pipe_path) {
     if (fd != -1) {
-        struct flock fl;
-        memset(&fl, 0, sizeof(fl));
-        fl.l_type = F_UNLCK;
-        fl.l_whence = SEEK_SET;
-        fl.l_start = 0;
-        fl.l_len = 0;
-        fcntl(fd, F_SETLK, &fl);
         close(fd);
     }
     if (pipe_path != NULL && pipe_path[0] != '\0') {
